@@ -36,6 +36,10 @@ PROTON_CUTOFF_ENERGY = 250000  # eV
 MU_CUTOFF = 0.999999
 THERMAL_THRESHOLD_FACTOR = 400
 
+# Proton condensed-scattering models
+PROTON_SCATTERING_HIGHLAND = 0
+PROTON_SCATTERING_BFP = 1
+
 # ==============
 # Particle types
 # ==============

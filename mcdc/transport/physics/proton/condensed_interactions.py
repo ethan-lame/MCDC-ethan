@@ -11,8 +11,13 @@ import mcdc.config as config
 import mcdc.numba_types as type_
 import mcdc.transport.util as util
 import mcdc.transport.linalg as linalg
+import mcdc.transport.physics.proton.native as proton_native
 
-from mcdc.constant import PROTON_CUTOFF_ENERGY, PROTON_MASS
+from mcdc.constant import (
+    PROTON_CUTOFF_ENERGY,
+    PROTON_MASS,
+    PROTON_SCATTERING_BFP,
+)
 from mcdc.transport.distribution import sample_normal
 from mcdc.transport.data import evaluate_data_clamped
 
@@ -47,7 +52,15 @@ def max_condensed_step_distance(particle_container, simulation, data):
         total_dedx = dedx
 
     max_fractional_energy_loss = condensed_interactions["max_fractional_energy_loss"]
-    return max_fractional_energy_loss * E / total_dedx / total_rho
+    max_distance = max_fractional_energy_loss * E / total_dedx / total_rho
+    if condensed_interactions["proton_scattering_model"] == PROTON_SCATTERING_BFP:
+        coefficient = proton_native.bfp_angular_diffusion_coefficient(
+            particle_container, simulation, data
+        )
+        if coefficient > 0.0:
+            angle_cut = condensed_interactions["proton_scattering_angle_cut"]
+            max_distance = min(max_distance, angle_cut**2 / (2.0 * coefficient))
+    return max_distance
 
 
 @njit
@@ -88,16 +101,49 @@ def condensed_interactions(
     particle["E"] = E - energy_loss
     interaction_data["energy_deposition"] += energy_loss * particle["w"]
 
-    X0 = material["radiation_length"]
+    condensed_interactions = simulation["settings"]["condensed_interactions"]
+    if condensed_interactions["proton_scattering_model"] == PROTON_SCATTERING_BFP:
+        sample_bfp_scattering(particle_container, distance, simulation, data)
+    else:
+        X0 = material["radiation_length"]
 
-    # Angular scattering according to MCS theory
-    phi, theta = sample_mcs_angle(
-        particle["E"], distance, total_rho_gcm3, X0, particle_container
-    )
-
-    rotate_direction(particle, phi, theta)
+        # Angular scattering according to MCS theory
+        phi, theta = sample_mcs_angle(
+            particle["E"], distance, total_rho_gcm3, X0, particle_container
+        )
+        rotate_direction(particle, phi, theta)
 
     return
+
+
+@njit
+def sample_bfp_scattering(particle_container, distance, simulation, data):
+    """Sample soft-angle diffusion and its correlated lateral displacement."""
+    particle = particle_container[0]
+    coefficient = proton_native.bfp_angular_diffusion_coefficient(
+        particle_container, simulation, data
+    )
+    if distance <= 0.0 or coefficient <= 0.0:
+        return
+
+    angle_scale = math.sqrt(coefficient * distance)
+    theta_x = angle_scale * sample_normal(particle_container)
+    theta_y = angle_scale * sample_normal(particle_container)
+    displacement_scale = math.sqrt(coefficient * distance**3 / 12.0)
+    displacement_x = 0.5 * distance * theta_x + displacement_scale * sample_normal(
+        particle_container
+    )
+    displacement_y = 0.5 * distance * theta_y + displacement_scale * sample_normal(
+        particle_container
+    )
+
+    u, v = perpendicular_basis(particle)
+    particle["x"] += displacement_x * u[0] + displacement_y * v[0]
+    particle["y"] += displacement_x * u[1] + displacement_y * v[1]
+    particle["z"] += displacement_x * u[2] + displacement_y * v[2]
+    theta = math.sqrt(theta_x**2 + theta_y**2)
+    if theta > 0.0:
+        rotate_direction(particle, math.atan2(theta_y, theta_x), theta)
 
 
 def negative_sigma_error(sigma):
@@ -168,23 +214,11 @@ def highland_lynch_dahl_sigma(E, distance, density, X0):
 
 
 @njit
-def rotate_direction(particle, phi, theta):
-    """
-    Rotate direction vector (ux, uy, uz) by polar angle theta
-    and azimuthal angle phi in the local frame.
-    Returns new (ux, uy, uz).
-    """
-
+def perpendicular_basis(particle):
     ux = particle["ux"]
     uy = particle["uy"]
     uz = particle["uz"]
 
-    sin_theta = np.sin(theta)
-    cos_theta = np.cos(theta)
-    cos_phi = np.cos(phi)
-    sin_phi = np.sin(phi)
-
-    # Build local perpendicular axes
     d = util.local_array(3, type_.float64)
     d[0] = ux
     d[1] = uy
@@ -206,6 +240,27 @@ def rotate_direction(particle, phi, theta):
     linalg.cross(u, d, perp)
     linalg.normalize(u)
     linalg.cross(v, d, u)
+
+    return u, v
+
+
+@njit
+def rotate_direction(particle, phi, theta):
+    """
+    Rotate direction vector (ux, uy, uz) by polar angle theta
+    and azimuthal angle phi in the local frame.
+    Returns new (ux, uy, uz).
+    """
+    d = util.local_array(3, type_.float64)
+    d[0] = particle["ux"]
+    d[1] = particle["uy"]
+    d[2] = particle["uz"]
+    u, v = perpendicular_basis(particle)
+
+    sin_theta = np.sin(theta)
+    cos_theta = np.cos(theta)
+    cos_phi = np.cos(phi)
+    sin_phi = np.sin(phi)
 
     d_new = util.local_array(3, type_.float64)
     for i in range(3):

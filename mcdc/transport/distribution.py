@@ -109,6 +109,137 @@ def sample_distribution_with_scale(E, distribution, rng_state, simulation, data)
 
 
 @njit
+def angular_distribution_split(E, distribution, mu_cut, simulation, data):
+    """Return the hard-angle probability and soft-angle transport moment."""
+    distribution_type = distribution["sub_type"]
+    if distribution_type == DISTRIBUTION_ISOTROPIC:
+        return 0.5 * (mu_cut + 1.0), 0.25 * (1.0 - mu_cut) ** 2
+    if distribution_type != DISTRIBUTION_MULTITABLE:
+        raise ValueError(
+            "BFP angular splitting requires isotropic or continuous multitable data"
+        )
+
+    table = simulation["multi_table_distributions"][distribution["sub_ID"]]
+    grid = mcdc_get.multi_table_distribution.grid_all(table, data)
+    laws = mcdc_get.multi_table_distribution.interpolations_all(table, data)
+    boundaries = mcdc_get.multi_table_distribution.interpolation_boundaries_all(
+        table, data
+    )
+    low, high, fraction, _ = incident_table_interval(E, grid, laws, boundaries)
+    cdf_low, moment_low = _continuous_angular_table_split(low, mu_cut, table, data)
+    if high == low:
+        return max(0.0, min(1.0, cdf_low)), max(0.0, moment_low)
+
+    cdf_high, moment_high = _continuous_angular_table_split(high, mu_cut, table, data)
+    hard_probability = max(
+        0.0, min(1.0, (1.0 - fraction) * cdf_low + fraction * cdf_high)
+    )
+    soft_moment = max(0.0, (1.0 - fraction) * moment_low + fraction * moment_high)
+    return hard_probability, soft_moment
+
+
+@njit
+def _continuous_angular_table_split(index, mu_cut, table, data):
+    """Return the CDF at the cutoff and the soft transport moment."""
+    discrete_offsets = mcdc_get.multi_table_distribution.discrete_offsets_all(
+        table, data
+    )
+    if discrete_offsets[index + 1] != discrete_offsets[index]:
+        raise ValueError("BFP angular splitting does not support discrete angle masses")
+
+    values, pdf, cdf, laws, boundaries = multi_table_arrays(index, table, data)
+    cdf_cut = cdf[0]
+    moment = 0.0
+    for i in range(len(values) - 1):
+        x0 = values[i]
+        x1 = values[i + 1]
+        law_index = 0
+        while law_index < len(boundaries) - 1 and i + 1 >= boundaries[law_index]:
+            law_index += 1
+        law = laws[law_index]
+
+        if mu_cut > x0 and mu_cut < x1:
+            cdf_cut = cdf[i] + integrate_segment(
+                mu_cut, x0, x1, pdf[i], pdf[i + 1], law
+            )
+        elif mu_cut >= x1:
+            cdf_cut = cdf[i + 1]
+
+        start = max(mu_cut, x0)
+        if start < x1:
+            moment += _integrate_soft_angular_moment(
+                start, x1, x0, x1, pdf[i], pdf[i + 1], law
+            )
+
+    return cdf_cut, moment
+
+
+@njit
+def _integrate_soft_angular_moment(start, end, x0, x1, pdf0, pdf1, law):
+    """Integrate (1 - mu) times the angular density with Gauss quadrature."""
+    midpoint = 0.5 * (start + end)
+    half_width = 0.5 * (end - start)
+    offset = half_width * math.sqrt(3.0 / 5.0)
+    mu0 = midpoint - offset
+    mu1 = midpoint
+    mu2 = midpoint + offset
+    density0 = interpolate(mu0, x0, x1, pdf0, pdf1, law)
+    density1 = interpolate(mu1, x0, x1, pdf0, pdf1, law)
+    density2 = interpolate(mu2, x0, x1, pdf0, pdf1, law)
+    return half_width * (
+        (5.0 / 9.0) * (1.0 - mu0) * density0
+        + (8.0 / 9.0) * (1.0 - mu1) * density1
+        + (5.0 / 9.0) * (1.0 - mu2) * density2
+    )
+
+
+@njit
+def sample_angular_distribution_tail(
+    E, distribution, mu_cut, rng_state, simulation, data
+):
+    """Sample an angular cosine conditional on being beyond the cutoff."""
+    distribution_type = distribution["sub_type"]
+    if distribution_type == DISTRIBUTION_ISOTROPIC:
+        return -1.0 + rng.lcg(rng_state) * (mu_cut + 1.0)
+    if distribution_type != DISTRIBUTION_MULTITABLE:
+        raise ValueError(
+            "BFP angular sampling requires isotropic or continuous multitable data"
+        )
+
+    table = simulation["multi_table_distributions"][distribution["sub_ID"]]
+    grid = mcdc_get.multi_table_distribution.grid_all(table, data)
+    laws = mcdc_get.multi_table_distribution.interpolations_all(table, data)
+    boundaries = mcdc_get.multi_table_distribution.interpolation_boundaries_all(
+        table, data
+    )
+    low, high, fraction, _ = incident_table_interval(E, grid, laws, boundaries)
+    cdf_low, _ = _continuous_angular_table_split(low, mu_cut, table, data)
+    tail_low = max(0.0, cdf_low)
+    if high == low:
+        if tail_low == 0.0:
+            raise ValueError("BFP elastic tail has zero probability")
+        xi = rng.lcg(rng_state) * tail_low
+        return sample_multi_table_at(low, xi, table, data)
+
+    cdf_high, _ = _continuous_angular_table_split(high, mu_cut, table, data)
+    tail_high = max(0.0, cdf_high)
+    low_weight = (1.0 - fraction) * tail_low
+    high_weight = fraction * tail_high
+    tail_probability = low_weight + high_weight
+    if tail_probability == 0.0:
+        raise ValueError("BFP elastic tail has zero probability")
+
+    if rng.lcg(rng_state) * tail_probability < low_weight:
+        index = low
+        cdf_at_cut = cdf_low
+    else:
+        index = high
+        cdf_at_cut = cdf_high
+    xi = rng.lcg(rng_state) * cdf_at_cut
+    return sample_multi_table_at(index, xi, table, data)
+
+
+@njit
 def _sample_distribution(E, distribution, rng_state, simulation, data, scale):
     distribution = resolve_mixture(E, distribution, rng_state, simulation, data)
     distribution_type = distribution["sub_type"]

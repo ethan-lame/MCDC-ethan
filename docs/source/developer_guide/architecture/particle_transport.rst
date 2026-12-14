@@ -55,6 +55,18 @@ Physics changes the particle and accumulates the contribution; the wrapper then 
 If condensed interactions and a discrete collision both occur during one step, their contributions are scored separately.
 The discrete collision's incoming state includes the preceding condensed changes.
 
+For protons, ``settings.condensed_interactions`` retains the Highland multiple-scattering model by default.
+Selecting ``proton_scattering_model="bfp"`` requires a ``proton_scattering_angle_cut`` in radians and partitions each evaluated elastic angular distribution:
+the below-cutoff transport moment in the distribution's angular frame contributes to angular diffusion, while the above-cutoff tail is sampled as discrete elastic events with a correspondingly reduced collision rate.
+This splits the existing MT2 elastic kernel rather than adding an independent Coulomb cross section, avoiding a second count of any Coulomb contribution or interference already present in the evaluation.
+Capture and inelastic reactions remain discrete and unchanged; the existing CSDA energy loss and straggling are also unchanged.
+The initial implementation supports isotropic and continuous multi-table angular distributions; discrete angular masses and other distribution forms are rejected for BFP.
+
+The BFP update samples the angular diffusion and its correlated endpoint lateral displacement.
+The displacement is ray-checked from the nominal step endpoint and clamped at its first geometry boundary; that boundary then follows the ordinary surface or lattice handling.
+The diffusion term changes only direction and position; energy transfer to recoil nuclei is accounted for by the existing discrete hard-scatter treatment, with recoil energy deposited locally.
+The scattering cutoff and step limits remain modeling parameters and require sensitivity/convergence validation for a chosen proton library and geometry.
+
 ``InteractionData.energy_deposition`` contains weighted deposited energy in eV.
 ``InteractionData.incident_particle`` supplies the tally filters, preserving energy, direction, and particle type even when physics changes or replaces the active particle.
 ``InteractionData.cell_ID`` preserves the incident top-cell ID.

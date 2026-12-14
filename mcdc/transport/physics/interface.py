@@ -69,9 +69,7 @@ def total_xs(particle_container, simulation, data):
             ELECTRON_REACTION_TOTAL, particle_container, simulation, data
         )
     elif particle_type == PARTICLE_PROTON:
-        return proton.macro_xs(
-            PROTON_REACTION_TOTAL, particle_container, simulation, data
-        )
+        return proton.native.collision_macro_xs(particle_container, simulation, data)
     elif particle_type == PARTICLE_PHOTON:
         return photon.macro_xs(
             PHOTON_REACTION_TOTAL, particle_container, simulation, data

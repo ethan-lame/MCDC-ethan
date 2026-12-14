@@ -2,6 +2,7 @@ import pytest
 import numpy as np
 
 import mcdc
+from mcdc.constant import PROTON_SCATTERING_BFP, PROTON_SCATTERING_HIGHLAND
 
 from mcdc.object_.settings import Settings
 
@@ -35,6 +36,14 @@ def test_transport_settings_are_independent():
     assert second.electron_transport.prioritize_low_energy
 
 
+def test_condensed_proton_scattering_defaults_to_highland():
+    settings = Settings()
+    assert (
+        settings.condensed_interactions.proton_scattering_model
+        == PROTON_SCATTERING_HIGHLAND
+    )
+
+
 def test_transport_settings_are_packed(prepare_simulation):
     def configure(simulation):
         simulation.settings.electron_transport.active = True
@@ -45,6 +54,20 @@ def test_transport_settings_are_packed(prepare_simulation):
     assert not settings["neutron_transport"]["prioritize_low_energy"]
     assert settings["electron_transport"]["active"]
     assert settings["electron_transport"]["prioritize_low_energy"]
+
+
+def test_bfp_proton_scattering_settings_are_packed(prepare_simulation):
+    def configure(simulation):
+        simulation.settings.condensed_interactions(
+            proton_scattering_model="bfp",
+            proton_scattering_angle_cut=0.05,
+        )
+
+    container, _ = prepare_simulation(configure=configure)
+    condensed = container[0]["settings"]["condensed_interactions"]
+    assert condensed["proton"]
+    assert condensed["proton_scattering_model"] == PROTON_SCATTERING_BFP
+    assert condensed["proton_scattering_angle_cut"] == pytest.approx(0.05)
 
 
 @pytest.mark.parametrize(

@@ -744,6 +744,8 @@ proton_reaction = into_dtype([
 condensed_interactions = into_dtype([
     ('proton', bool_),
     ('max_fractional_energy_loss', float64),
+    ('proton_scattering_model', int64),
+    ('proton_scattering_angle_cut', float64),
 ])
 
 neutron_multigroup = into_dtype([

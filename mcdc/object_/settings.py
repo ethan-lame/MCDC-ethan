@@ -41,15 +41,21 @@ class CondensedInteractions(MCDCBase):
 
     proton: bool  # Whether proton interactions are condensed
     max_fractional_energy_loss: float  # Step limit based on mean energy loss
+    proton_scattering_model: int
+    proton_scattering_angle_cut: float
 
     def __init__(self) -> None:
         self.proton = False
         self.max_fractional_energy_loss = 1.0
+        self.proton_scattering_model = PROTON_SCATTERING_HIGHLAND
+        self.proton_scattering_angle_cut = 0.0
 
     def __call__(
         self,
         proton: bool = True,
         max_fractional_energy_loss: float = 1.0,
+        proton_scattering_model: str = "highland",
+        proton_scattering_angle_cut: float | None = None,
     ) -> None:
         """Configure condensed interactions.
 
@@ -65,6 +71,13 @@ class CondensedInteractions(MCDCBase):
             by all supported particle types.
             Must be in (0, 1]. Defaults to 1.0. This limits the step length,
             not the sampled energy loss after straggling.
+        proton_scattering_model : {"highland", "bfp"}, optional
+            Angular-scattering model for condensed proton interactions.
+            Defaults to the existing Highland model.
+        proton_scattering_angle_cut : float, optional
+            Polar-angle cutoff in radians for the BFP elastic-scattering split.
+            Required when ``proton_scattering_model="bfp"``. It must be finite
+            and in (0, pi).
 
         Examples
         --------
@@ -84,8 +97,33 @@ class CondensedInteractions(MCDCBase):
         ):
             print_error("max_fractional_energy_loss must be finite and in (0, 1].")
 
+        if proton_scattering_model == "highland":
+            scattering_model = PROTON_SCATTERING_HIGHLAND
+        elif proton_scattering_model == "bfp":
+            scattering_model = PROTON_SCATTERING_BFP
+        else:
+            print_error("proton_scattering_model must be 'highland' or 'bfp'.")
+
+        angle_cut = 0.0
+        if scattering_model == PROTON_SCATTERING_BFP:
+            if not proton:
+                print_error(
+                    "BFP proton scattering requires condensed proton interactions."
+                )
+            if proton_scattering_angle_cut is None:
+                print_error(
+                    "proton_scattering_angle_cut is required for BFP proton scattering."
+                )
+            angle_cut = float(proton_scattering_angle_cut)
+            if not np.isfinite(angle_cut) or not (0.0 < angle_cut < np.pi):
+                print_error(
+                    "proton_scattering_angle_cut must be finite and in (0, pi)."
+                )
+
         self.proton = proton
         self.max_fractional_energy_loss = max_fractional_energy_loss
+        self.proton_scattering_model = scattering_model
+        self.proton_scattering_angle_cut = angle_cut
 
 
 # ======================================================================================

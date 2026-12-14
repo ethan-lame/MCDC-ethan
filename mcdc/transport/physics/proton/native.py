@@ -33,12 +33,15 @@ from mcdc.constant import (
     PARTICLE_PROTON,
     PARTICLE_ANY,
     PROTON_CUTOFF_ENERGY,
+    PROTON_SCATTERING_BFP,
 )
 from mcdc.transport.physics.cross_species_production import produce_cross_species
 from mcdc.transport.distribution import (
     sample_correlated_distribution_with_scale,
     sample_distribution_with_scale,
     sample_distribution,
+    angular_distribution_split,
+    sample_angular_distribution_tail,
 )
 from mcdc.transport.physics.util import (
     evaluate_proton_xs_energy_grid,
@@ -73,6 +76,19 @@ def particle_energy_from_speed(speed):
 
 @njit
 def macro_xs(reaction_type, particle_container, simulation, data):
+    if reaction_type == PROTON_REACTION_TOTAL:
+        condensed = simulation["settings"]["condensed_interactions"]
+        if (
+            condensed["proton"]
+            and condensed["proton_scattering_model"] == PROTON_SCATTERING_BFP
+        ):
+            return collision_macro_xs(particle_container, simulation, data)
+
+    return _macro_xs(reaction_type, particle_container, simulation, data)
+
+
+@njit
+def _macro_xs(reaction_type, particle_container, simulation, data):
     particle = particle_container[0]
     material = simulation["materials"][particle["material_ID"]]
     E = particle["E"]
@@ -89,6 +105,91 @@ def macro_xs(reaction_type, particle_container, simulation, data):
         total += nuclide_density * xs
 
     return total
+
+
+@njit
+def collision_macro_xs(particle_container, simulation, data):
+    particle = particle_container[0]
+    condensed = simulation["settings"]["condensed_interactions"]
+    if (
+        condensed["proton"]
+        and condensed["proton_scattering_model"] == PROTON_SCATTERING_BFP
+    ):
+        material = simulation["materials"][particle["material_ID"]]
+        total = 0.0
+        for i in range(material["N_nuclide"]):
+            nuclide_ID = int(mcdc_get.material.nuclide_IDs(i, material, data))
+            nuclide = simulation["nuclides"][nuclide_ID]
+            density = mcdc_get.material.nuclide_densities(i, material, data)
+            total += density * collision_micro_xs(
+                particle["E"], nuclide, simulation, data
+            )
+        return total
+    return _macro_xs(
+        PROTON_REACTION_TOTAL, particle_container, simulation, data
+    )
+
+
+@njit
+def collision_micro_xs(E, nuclide, simulation, data):
+    sigma_total = total_micro_xs(PROTON_REACTION_TOTAL, E, nuclide, data)
+    condensed = simulation["settings"]["condensed_interactions"]
+    if (
+        not condensed["proton"]
+        or condensed["proton_scattering_model"] != PROTON_SCATTERING_BFP
+    ):
+        return sigma_total
+
+    sigma_elastic = total_micro_xs(
+        PROTON_REACTION_ELASTIC_SCATTERING, E, nuclide, data
+    )
+    sigma_large, _ = bfp_elastic_components(E, nuclide, simulation, data)
+    return max(0.0, sigma_total - sigma_elastic) + sigma_large
+
+
+@njit
+def bfp_elastic_components(E, nuclide, simulation, data):
+    """Return hard-angle elastic cross section and soft transport moment."""
+    condensed = simulation["settings"]["condensed_interactions"]
+    mu_cut = math.cos(condensed["proton_scattering_angle_cut"])
+    hard_xs = 0.0
+    soft_moment_xs = 0.0
+    for i in range(nuclide["N_proton_elastic_scattering_reaction"]):
+        reaction_ID = int(
+            mcdc_get.nuclide.proton_elastic_scattering_reaction_IDs(i, nuclide, data)
+        )
+        reaction = simulation["proton_reactions"][reaction_ID]
+        xs = reaction_micro_xs(E, reaction, nuclide, data)
+        distribution = simulation["distributions"][
+            simulation["proton_elastic_scattering_reactions"][
+                reaction["sub_ID"]
+            ]["mu_table_ID"]
+        ]
+        hard_probability, soft_moment = angular_distribution_split(
+            E, distribution, mu_cut, simulation, data
+        )
+        hard_xs += xs * hard_probability
+        soft_moment_xs += xs * soft_moment
+    return hard_xs, soft_moment_xs
+
+
+@njit
+def bfp_angular_diffusion_coefficient(particle_container, simulation, data):
+    """Return the soft elastic angular variance per unit path length."""
+    particle = particle_container[0]
+    material = simulation["materials"][particle["material_ID"]]
+    coefficient = 0.0
+    for i in range(material["N_nuclide"]):
+        nuclide_ID = int(mcdc_get.material.nuclide_IDs(i, material, data))
+        nuclide = simulation["nuclides"][nuclide_ID]
+        density = mcdc_get.material.nuclide_densities(i, material, data)
+        _, soft_moment_xs = bfp_elastic_components(
+            particle["E"], nuclide, simulation, data
+        )
+        A = nuclide["atomic_weight_ratio"]
+        lab_angle_scale = A / (A + 1.0)
+        coefficient += density * soft_moment_xs * lab_angle_scale**2
+    return coefficient
 
 
 @njit
@@ -160,7 +261,7 @@ def collision(particle_container, interaction_data_container, program, data):
     # Sample colliding nuclide
     # ==================================================================================
 
-    SigmaT = macro_xs(PROTON_REACTION_TOTAL, particle_container, simulation, data)
+    SigmaT = collision_macro_xs(particle_container, simulation, data)
 
     # TODO: add implicit capture for protons
     xi = rng.lcg(particle_container) * SigmaT
@@ -170,7 +271,7 @@ def collision(particle_container, interaction_data_container, program, data):
         nuclide = simulation["nuclides"][nuclide_ID]
 
         nuclide_density = mcdc_get.material.nuclide_densities(i, material, data)
-        sigmaT = total_micro_xs(PROTON_REACTION_TOTAL, E, nuclide, data)
+        sigmaT = collision_micro_xs(E, nuclide, simulation, data)
 
         SigmaT_nuclide = nuclide_density * sigmaT
         total += SigmaT_nuclide
@@ -182,11 +283,21 @@ def collision(particle_container, interaction_data_container, program, data):
     # Sample and perform reaction
     # ==================================================================================
 
-    sigma_elastic = total_micro_xs(PROTON_REACTION_ELASTIC_SCATTERING, E, nuclide, data)
+    condensed = simulation["settings"]["condensed_interactions"]
+    bfp_active = (
+        condensed["proton"]
+        and condensed["proton_scattering_model"] == PROTON_SCATTERING_BFP
+    )
+    sigma_elastic = total_micro_xs(
+        PROTON_REACTION_ELASTIC_SCATTERING, E, nuclide, data
+    )
+    if bfp_active:
+        sigma_elastic, _ = bfp_elastic_components(E, nuclide, simulation, data)
     sigma_inelastic = total_micro_xs(
         PROTON_REACTION_INELASTIC_SCATTERING, E, nuclide, data
     )
     sigma_capture = total_micro_xs(PROTON_REACTION_CAPTURE, E, nuclide, data)
+    sigmaT = collision_micro_xs(E, nuclide, simulation, data)
     xi = rng.lcg(particle_container) * sigmaT
 
     # Elastic scattering
@@ -202,18 +313,49 @@ def collision(particle_container, interaction_data_container, program, data):
                 )
             )
             reaction = simulation["proton_reactions"][reaction_ID]
-            total += reaction_micro_xs(E, reaction, nuclide, data)
+            reaction_xs = reaction_micro_xs(E, reaction, nuclide, data)
+            if bfp_active:
+                distribution = simulation["distributions"][
+                    simulation["proton_elastic_scattering_reactions"][
+                        reaction["sub_ID"]
+                    ]["mu_table_ID"]
+                ]
+                mu_cut = math.cos(condensed["proton_scattering_angle_cut"])
+                hard_probability, _ = angular_distribution_split(
+                    E, distribution, mu_cut, simulation, data
+                )
+                reaction_xs *= hard_probability
+            total += reaction_xs
 
             # Execute the reaction
             if xi < total:
-                elastic_scattering(
-                    reaction,
-                    particle_container,
-                    interaction_data_container,
-                    nuclide,
-                    simulation,
-                    data,
-                )
+                if bfp_active:
+                    mu0 = sample_angular_distribution_tail(
+                        E,
+                        distribution,
+                        mu_cut,
+                        particle_container,
+                        simulation,
+                        data,
+                    )
+                    elastic_scattering_at_mu(
+                        reaction,
+                        particle_container,
+                        interaction_data_container,
+                        nuclide,
+                        simulation,
+                        data,
+                        mu0,
+                    )
+                else:
+                    elastic_scattering(
+                        reaction,
+                        particle_container,
+                        interaction_data_container,
+                        nuclide,
+                        simulation,
+                        data,
+                    )
                 return
 
     # Capture
@@ -320,6 +462,29 @@ def capture(
 def elastic_scattering(
     reaction, particle_container, interaction_data_container, nuclide, simulation, data
 ):
+    elastic_scattering_at_mu(
+        reaction,
+        particle_container,
+        interaction_data_container,
+        nuclide,
+        simulation,
+        data,
+        0.0,
+        False,
+    )
+
+
+@njit
+def elastic_scattering_at_mu(
+    reaction,
+    particle_container,
+    interaction_data_container,
+    nuclide,
+    simulation,
+    data,
+    mu0,
+    use_preselected_mu=True,
+):
     particle = particle_container[0]
     interaction_data = interaction_data_container[0]
     sub_ID = reaction["sub_ID"]
@@ -376,8 +541,14 @@ def elastic_scattering(
     uy = vy / speed
     uz = vz / speed
 
-    mu_distribution = simulation["distributions"][elastic_scattering["mu_table_ID"]]
-    mu0 = sample_distribution(E, mu_distribution, particle_container, simulation, data)
+    if not use_preselected_mu:
+        mu_distribution = simulation["distributions"][
+            elastic_scattering["mu_table_ID"]
+        ]
+        mu0 = sample_distribution(
+            E, mu_distribution, particle_container, simulation, data
+        )
+
     # Scatter the direction in COM
     azi = 2.0 * PI * rng.lcg(particle_container)
     ux_new, uy_new, uz_new = scatter_direction(ux, uy, uz, mu0, azi)

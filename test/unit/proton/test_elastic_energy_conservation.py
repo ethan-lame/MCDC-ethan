@@ -4,7 +4,14 @@ import pytest
 
 import mcdc
 import mcdc.numba_types as type_
-from mcdc.constant import PARTICLE_PROTON
+from mcdc.constant import PARTICLE_PROTON, PROTON_SCATTERING_BFP
+from mcdc.transport.distribution import (
+    angular_distribution_split,
+    sample_angular_distribution_tail,
+)
+from mcdc.transport.physics.proton.condensed_interactions import (
+    sample_bfp_scattering,
+)
 import mcdc.transport.physics.proton.native as proton_native
 
 
@@ -150,3 +157,73 @@ def test_elastic_scattering_conserves_energy(elastic_model):
         interaction[0]["energy_deposition"]
         + particle_container[0]["E"] * particle_container[0]["w"]
     ) == pytest.approx(1.5e6, rel=1e-12)
+
+
+def test_angular_distribution_split_preserves_probability_and_moment(elastic_model):
+    simulation, data = elastic_model
+    reaction = simulation["proton_reactions"][0]
+    elastic = simulation["proton_elastic_scattering_reactions"][reaction["sub_ID"]]
+    distribution = simulation["distributions"][elastic["mu_table_ID"]]
+
+    hard_probability, soft_moment = angular_distribution_split(
+        1.5e6, distribution, 0.0, simulation, data
+    )
+
+    assert hard_probability == pytest.approx(0.5)
+    assert soft_moment == pytest.approx(0.25)
+
+    particle_container = _make_particle(1.5e6)
+    for _ in range(100):
+        mu = sample_angular_distribution_tail(
+            1.5e6, distribution, 0.0, particle_container, simulation, data
+        )
+        assert -1.0 <= mu <= 0.0
+
+
+def test_bfp_collision_xs_excludes_soft_elastic_scattering(elastic_model):
+    simulation, data = elastic_model
+    condensed = simulation["settings"]["condensed_interactions"]
+    condensed["proton"] = True
+    condensed["proton_scattering_model"] = PROTON_SCATTERING_BFP
+    condensed["proton_scattering_angle_cut"] = np.pi / 2.0
+
+    particle_container = _make_particle(1.5e6)
+    effective_xs = proton_native.collision_micro_xs(
+        1.5e6, simulation["nuclides"][0], simulation, data
+    )
+
+    assert effective_xs == pytest.approx(1.5)
+
+
+def test_bfp_scattering_updates_direction_and_lateral_position(elastic_model):
+    simulation, data = elastic_model
+    condensed = simulation["settings"]["condensed_interactions"]
+    condensed["proton"] = True
+    condensed["proton_scattering_model"] = PROTON_SCATTERING_BFP
+    condensed["proton_scattering_angle_cut"] = np.pi / 2.0
+    particle_container = _make_particle(1.5e6)
+
+    sample_bfp_scattering(particle_container, 1.0e-3, simulation, data)
+
+    particle = particle_container[0]
+    assert np.linalg.norm([particle["ux"], particle["uy"], particle["uz"]]) == (
+        pytest.approx(1.0)
+    )
+    assert particle["x"] != 0.0 or particle["y"] != 0.0
+    assert particle["z"] == 0.0
+
+
+def test_bfp_collision_path_runs_with_the_split_elastic_kernel(elastic_model):
+    simulation, data = elastic_model
+    condensed = simulation["settings"]["condensed_interactions"]
+    condensed["proton"] = True
+    condensed["proton_scattering_model"] = PROTON_SCATTERING_BFP
+    condensed["proton_scattering_angle_cut"] = np.pi / 4.0
+    particle_container = _make_particle(1.5e6)
+    interaction = _make_interaction_data(particle_container[0])
+
+    proton_native.collision(particle_container, interaction, simulation, data)
+
+    particle = particle_container[0]
+    assert np.isfinite(particle["E"])
+    assert np.isfinite(interaction[0]["energy_deposition"])

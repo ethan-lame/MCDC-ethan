@@ -1,3 +1,5 @@
+import math
+
 from numba import njit, objmode, uint64
 
 ####
@@ -502,6 +504,7 @@ def condensed_interactions(particle_container, distance, simulation, data):
 
     incident_container = util.local_array(1, type_.particle)
     incident_container[0] = particle
+    original_surface_ID = particle["surface_ID"]
 
     interaction_data_container = util.local_array(1, type_.interaction_data)
     interaction_data_container[0]["energy_deposition"] = 0.0
@@ -516,17 +519,74 @@ def condensed_interactions(particle_container, distance, simulation, data):
         particle_container, interaction_data_container, distance, simulation, data
     )
 
+    condensed = simulation["settings"]["condensed_interactions"]
+    lateral_boundary_hit = False
+    if condensed["proton_scattering_model"] == PROTON_SCATTERING_BFP:
+        if incident_container[0]["event"] & EVENT_GEOMETRY_CROSSING:
+            particle["x"] = incident_container[0]["x"]
+            particle["y"] = incident_container[0]["y"]
+            particle["z"] = incident_container[0]["z"]
+        else:
+            lateral_boundary_hit = clamp_bfp_lateral_displacement(
+                particle_container, incident_container, simulation, data
+            )
+
     # Score the condensed contribution at the step endpoint.
     score_interaction_tallies(interaction_data_container, simulation, data)
 
     # Deflection can turn the particle back into the incident region.
-    if particle["alive"] and particle["surface_ID"] >= 0:
+    if (
+        particle["alive"]
+        and not lateral_boundary_hit
+        and original_surface_ID >= 0
+        and particle["surface_ID"] >= 0
+    ):
         if not geometry.surface_crossing_valid(
             incident_container, particle_container, distance, simulation, data
         ):
             # Keep the geometry event so coincident lattice crossings and the
             # outgoing cell are resolved even when this surface is not crossed.
             particle["surface_ID"] = -1
+
+
+@njit
+def clamp_bfp_lateral_displacement(
+    particle_container, incident_container, simulation, data
+):
+    """Stop a BFP lateral displacement at its first geometry boundary."""
+    particle = particle_container[0]
+    incident = incident_container[0]
+    dx = particle["x"] - incident["x"]
+    dy = particle["y"] - incident["y"]
+    dz = particle["z"] - incident["z"]
+    displacement = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if displacement == 0.0:
+        return False
+
+    test_container = util.local_array(1, type_.particle)
+    test_container[0] = incident
+    test_particle = test_container[0]
+    test_particle["ux"] = dx / displacement
+    test_particle["uy"] = dy / displacement
+    test_particle["uz"] = dz / displacement
+    test_particle["surface_ID"] = -1
+    test_particle["event"] = EVENT_NONE
+    boundary_distance = geometry.inspect_geometry(test_container, simulation, data)
+    if boundary_distance > displacement and not geometry.check_coincidence(
+        boundary_distance, displacement
+    ):
+        return False
+
+    particle["x"] = incident["x"] + dx * boundary_distance / displacement
+    particle["y"] = incident["y"] + dy * boundary_distance / displacement
+    particle["z"] = incident["z"] + dz * boundary_distance / displacement
+    particle["surface_ID"] = test_particle["surface_ID"]
+    if particle["event"] & EVENT_TIME_BOUNDARY:
+        particle["surface_ID"] = -1
+    else:
+        particle["event"] &= ~EVENT_COLLISION
+        particle["event"] |= EVENT_GEOMETRY_CROSSING
+    return True
 
 
 @njit
