@@ -1,8 +1,11 @@
 import h5py
 import numpy as np
 import pytest
+from scipy.integrate import quad
 
 import mcdc
+import mcdc.mcdc_get as mcdc_get
+import mcdc.mcdc_set as mcdc_set
 import mcdc.numba_types as type_
 from mcdc.constant import PARTICLE_PROTON, PROTON_SCATTERING_BFP
 from mcdc.transport.distribution import (
@@ -193,6 +196,79 @@ def test_bfp_collision_xs_excludes_soft_elastic_scattering(elastic_model):
     )
 
     assert effective_xs == pytest.approx(1.5)
+
+
+@pytest.mark.parametrize(
+    ("target", "atomic_weight_ratio"),
+    [
+        ("H", 1.008),
+        ("C", 12.011),
+        ("Al", 26.982),
+        ("Si", 28.085),
+        ("Fe", 55.845),
+    ],
+)
+@pytest.mark.parametrize("energy", [0.5e6, 2.0e6, 8.0e6])
+def test_bfp_diffusion_coefficient_matches_integrated_soft_cross_section(
+    elastic_model, target, atomic_weight_ratio, energy
+):
+    """Check energy interpolation, number-density weighting, and target-mass scaling.
+
+    All target cases use the same synthetic isotropic cross-section kernel; only
+    the target mass is varied so this test isolates the mass-dependent factor.
+    """
+    simulation, data = elastic_model
+    condensed = simulation["settings"]["condensed_interactions"]
+    condensed["proton"] = True
+    condensed["proton_scattering_model"] = PROTON_SCATTERING_BFP
+    angle_cut = 0.35
+    condensed["proton_scattering_angle_cut"] = angle_cut
+
+    material = simulation["materials"][0]
+    densities = np.array([0.25, 0.75], dtype=np.float64)
+    mcdc_set.material.nuclide_densities_all(material, data, densities)
+
+    xs_grid = np.array([0.25, 1.25, 2.25], dtype=np.float64)
+    for i in range(material["N_nuclide"]):
+        nuclide_ID = int(mcdc_get.material.nuclide_IDs(i, material, data))
+        nuclide = simulation["nuclides"][nuclide_ID]
+        nuclide["atomic_weight_ratio"] = atomic_weight_ratio
+        for j in range(nuclide["N_proton_elastic_scattering_reaction"]):
+            reaction_ID = int(
+                mcdc_get.nuclide.proton_elastic_scattering_reaction_IDs(
+                    j, nuclide, data
+                )
+            )
+            reaction = simulation["proton_reactions"][reaction_ID]
+            mcdc_set.proton_reaction.xs_all(reaction, data, xs_grid)
+
+    particle_container = _make_particle(energy)
+    actual = proton_native.bfp_angular_diffusion_coefficient(
+        particle_container, simulation, data
+    )
+
+    incident_energies = np.array([0.1e6, 1.0e6, 10.0e6])
+    sigma_elastic = np.interp(energy, incident_energies, xs_grid)
+    lab_angle_scale = atomic_weight_ratio / (atomic_weight_ratio + 1.0)
+    macroscopic_soft_transport_xs = 0.0
+    for density in densities:
+        integral, _ = quad(
+            lambda theta: (
+                2.0
+                * np.pi
+                * (1.0 - np.cos(theta))
+                * (sigma_elastic / (4.0 * np.pi))
+                * np.sin(theta)
+            ),
+            0.0,
+            angle_cut,
+            epsabs=1.0e-13,
+            epsrel=1.0e-13,
+        )
+        macroscopic_soft_transport_xs += density * lab_angle_scale**2 * integral
+    expected = 0.5 * macroscopic_soft_transport_xs
+
+    assert actual == pytest.approx(expected, rel=1.0e-11, abs=1.0e-14), target
 
 
 def test_bfp_scattering_updates_direction_and_lateral_position(elastic_model):

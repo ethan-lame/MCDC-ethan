@@ -29,37 +29,20 @@ def max_condensed_step_distance(particle_container, simulation, data):
     particle = particle_container[0]
     material = simulation["materials"][particle["material_ID"]]
     E = particle["E"]
-    total_rho = 0.0
-    total_dedx = 0.0
 
-    for i in range(material["N_nuclide"]):
-        nuclide_ID = int(mcdc_get.material.nuclide_IDs(i, material, data))
-        nuclide = simulation["nuclides"][nuclide_ID]
-
-        if not material["stopping_power_provided"]:
-            stopping_power = simulation["data"][nuclide["stopping_power_ID"]]
-            dedx = evaluate_data_clamped(E, stopping_power, simulation, data)
-            total_dedx += dedx
-
-        atomic_mass = nuclide["atomic_weight_ratio"]
-        nuclide_density = mcdc_get.material.nuclide_densities(i, material, data)
-        density_gcm3 = nuclide_density * 1e24 * atomic_mass / (6.022e23)
-        total_rho += density_gcm3
-
-    if material["stopping_power_provided"]:
-        stopping_power = simulation["data"][material["stopping_power_ID"]]
-        dedx = evaluate_data_clamped(E, stopping_power, simulation, data)
-        total_dedx = dedx
+    _, total_linear_stopping_power, _ = calculate_total_stopping_power(particle_container, simulation, data)
 
     max_fractional_energy_loss = condensed_interactions["max_fractional_energy_loss"]
-    max_distance = max_fractional_energy_loss * E / total_dedx / total_rho
+    max_distance = max_fractional_energy_loss * E / total_linear_stopping_power
     if condensed_interactions["proton_scattering_model"] == PROTON_SCATTERING_BFP:
-        coefficient = proton_native.bfp_angular_diffusion_coefficient(
+        diffusion_coefficient = proton_native.bfp_angular_diffusion_coefficient(
             particle_container, simulation, data
         )
-        if coefficient > 0.0:
+        if diffusion_coefficient > 0.0:
             angle_cut = condensed_interactions["proton_scattering_angle_cut"]
-            max_distance = min(max_distance, angle_cut**2 / (2.0 * coefficient))
+            max_distance = min(
+                max_distance, angle_cut**2 / (4.0 * diffusion_coefficient)
+            )
     return max_distance
 
 
@@ -80,17 +63,23 @@ def condensed_interactions(
         particle["E"] = 0.0
         return
 
-    average_A, average_Z, total_stopping_power, total_rho_gcm3 = (
+    Z_over_A, total_linear_stopping_power, total_rho_gcm3 = (
         calculate_total_stopping_power(particle_container, simulation, data)
     )
-    energy_loss = total_stopping_power * total_rho_gcm3 * distance
+    energy_loss = total_linear_stopping_power * distance
 
     # Energy straggling variance in units of MeV^2
     energy_straggling_variance = (
-        0.1569 * total_rho_gcm3 * average_Z / average_A * distance
+        0.1569 * total_rho_gcm3 * Z_over_A * distance
     )
     # Convert to units of eV^2
-    energy_straggling_variance *= (1e6) ** 2
+    energy_straggling_variance *= (1e6) ** 2\
+
+    # Relativistic effects on energy straggling
+    beta2 = E * (E + 2.0 * PROTON_MASS) / (E + PROTON_MASS)**2
+    relativistic_factor = ((1.0 - 0.5 * beta2) / (1.0 - beta2))
+    energy_straggling_variance *= relativistic_factor
+
     energy_straggling_modifier = math.sqrt(energy_straggling_variance) * sample_normal(
         particle_container
     )
@@ -120,16 +109,17 @@ def condensed_interactions(
 def sample_bfp_scattering(particle_container, distance, simulation, data):
     """Sample soft-angle diffusion and its correlated lateral displacement."""
     particle = particle_container[0]
-    coefficient = proton_native.bfp_angular_diffusion_coefficient(
+    diffusion_coefficient = proton_native.bfp_angular_diffusion_coefficient(
         particle_container, simulation, data
     )
-    if distance <= 0.0 or coefficient <= 0.0:
+    if distance <= 0.0 or diffusion_coefficient <= 0.0:
         return
 
-    angle_scale = math.sqrt(coefficient * distance)
+    angular_variance = 2.0 * diffusion_coefficient * distance
+    angle_scale = math.sqrt(angular_variance)
     theta_x = angle_scale * sample_normal(particle_container)
     theta_y = angle_scale * sample_normal(particle_container)
-    displacement_scale = math.sqrt(coefficient * distance**3 / 12.0)
+    displacement_scale = math.sqrt(angular_variance * distance**2 / 12.0)
     displacement_x = 0.5 * distance * theta_x + displacement_scale * sample_normal(
         particle_container
     )
@@ -183,8 +173,11 @@ def sample_mcs_angle(E, distance, density, X0, particle_container):
     if sigma < 0.0:
         negative_sigma_error(sigma)
 
-    # Sample theta from the Highland distribution; phi uniformly from (0, 2pi)
-    theta = abs(sigma * sample_normal(particle_container))
+    # Sample theta_x and theta_y from the Highland distribution; phi uniformly from (0, 2pi)
+    theta_x = sigma * sample_normal(particle_container)
+    theta_y = sigma * sample_normal(particle_container)
+    theta = math.sqrt(theta_x**2 + theta_y**2)
+
     phi = 2.0 * np.pi * rng.lcg(particle_container)
 
     return phi, theta
@@ -196,19 +189,23 @@ def highland_lynch_dahl_sigma(E, distance, density, X0):
     beta = p / (E + PROTON_MASS)
     z = 1  # Incident particle is a proton, Z=1
 
-    # X0 is measured in g/cm^2
-    # Highland formula, modified by Lynch & Dahl
-    radiation_distance_fraction = density * distance / X0
-    sigma = (
-        (13.6e6 / p * beta)
-        * z
-        * math.sqrt(radiation_distance_fraction)
-        * (1 + 0.088 * math.log10(radiation_distance_fraction))
-    )
-    sigma = abs(sigma)
+    # Fraction of a radiation length
+    t = density * distance / X0
+    if t <= 0.0:
+        return 0.0
 
-    if sigma < 0.0:
-        negative_sigma_error(sigma)
+    # Highland-Lynch-Dahl correction
+    correction = 1.0 + 0.088 * math.log10(t)
+
+    if correction <= 0.0:
+        negative_sigma_error(correction)
+
+    sigma = (
+        (13.6e6 / (p * beta))
+        * z
+        * math.sqrt(t)
+        * correction
+    )
 
     return sigma
 
@@ -280,20 +277,14 @@ def calculate_total_stopping_power(particle_container, simulation, data):
     material = simulation["materials"][particle["material_ID"]]
     E = particle["E"]
 
-    total_stopping_power = 0.0
+    total_linear_stopping_power = 0.0
     total_rho_gcm3 = 0.0
-    total_Z = 0.0
-    total_A = 0.0
+    sum_nZ = 0.0
+    sum_nA = 0.0
     # Find the total stopping power by summing over every nuclide in the material
     for i in range(material["N_nuclide"]):
         nuclide_ID = int(mcdc_get.material.nuclide_IDs(i, material, data))
         nuclide = simulation["nuclides"][nuclide_ID]
-
-        # If no stopping power provided, we calculate it ourselves here
-        if not material["stopping_power_provided"]:
-            stopping_power = simulation["data"][nuclide["stopping_power_ID"]]
-            dedx = evaluate_data_clamped(E, stopping_power, simulation, data)
-            total_stopping_power += dedx
 
         # Convert atoms/barn-cm to g/cm3:
         atomic_mass = nuclide["atomic_weight_ratio"]  # mass in amu
@@ -301,16 +292,21 @@ def calculate_total_stopping_power(particle_container, simulation, data):
         density_gcm3 = nuclide_density * 1e24 * atomic_mass / (6.022e23)
         total_rho_gcm3 += density_gcm3
 
-        element = simulation["elements"][nuclide["element_ID"]]
-        total_Z += element["atomic_number"]
-        total_A += nuclide["mass_number"]
+        # If no stopping power provided, we calculate it ourselves here
+        if not material["stopping_power_provided"]:
+            stopping_power = simulation["data"][nuclide["stopping_power_ID"]]
+            dedx = evaluate_data_clamped(E, stopping_power, simulation, data)
+            total_linear_stopping_power += dedx * density_gcm3
 
-    average_Z = total_Z / material["N_nuclide"]
-    average_A = total_A / material["N_nuclide"]
+        element = simulation["elements"][nuclide["element_ID"]]
+        sum_nZ += nuclide_density * element["atomic_number"]
+        sum_nA += nuclide_density * nuclide["mass_number"]
 
     if material["stopping_power_provided"]:
         stopping_power = simulation["data"][material["stopping_power_ID"]]
         dedx = evaluate_data_clamped(E, stopping_power, simulation, data)
-        total_stopping_power = dedx
+        total_linear_stopping_power = dedx * density_gcm3
 
-    return average_A, average_Z, total_stopping_power, total_rho_gcm3
+    Z_over_A = sum_nZ / sum_nA
+
+    return Z_over_A, total_linear_stopping_power, total_rho_gcm3

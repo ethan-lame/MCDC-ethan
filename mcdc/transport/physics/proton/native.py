@@ -175,7 +175,7 @@ def bfp_elastic_components(E, nuclide, simulation, data):
 
 @njit
 def bfp_angular_diffusion_coefficient(particle_container, simulation, data):
-    """Return the soft elastic angular variance per unit path length."""
+    """Return the soft-scattering angular diffusion coefficient D_omega."""
     particle = particle_container[0]
     material = simulation["materials"][particle["material_ID"]]
     coefficient = 0.0
@@ -188,7 +188,7 @@ def bfp_angular_diffusion_coefficient(particle_container, simulation, data):
         )
         A = nuclide["atomic_weight_ratio"]
         lab_angle_scale = A / (A + 1.0)
-        coefficient += density * soft_moment_xs * lab_angle_scale**2
+        coefficient += 0.5 * density * soft_moment_xs * lab_angle_scale**2
     return coefficient
 
 
